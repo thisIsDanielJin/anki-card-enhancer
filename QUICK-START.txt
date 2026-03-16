@@ -1,0 +1,50 @@
+╔═══════════════════════════════════════════════════════════════╗
+║                   ANKI HELPER - QUICK START                   ║
+╚═══════════════════════════════════════════════════════════════╝
+
+🚀 EASIEST WAY TO RUN:
+
+   ~/Documents/anki\ scripts/anki.sh
+
+   → Opens an interactive menu with all options
+
+
+📝 ONE-TIME SETUP (Optional but recommended):
+
+   ~/Documents/anki\ scripts/setup-alias.sh
+   source ~/.zshrc
+
+   → Now you can just type: anki-helper
+
+
+✨ WHAT IT DOES:
+
+   Etymology: Breaks down Korean words into components
+              Example: 세수 → 洗 (wash) + 水 (water)
+
+   Images:    Adds relevant photos using AI vision
+              - Fetches 3 candidates
+              - Claude picks the best one
+              - Only adds to visual words
+
+
+💡 RECOMMENDED FIRST RUN:
+
+   1. Open Anki (must be running!)
+   2. Run: ~/Documents/anki\ scripts/anki.sh
+   3. Choose "4) Preview etymology" to see what would be added
+   4. Choose "5) Preview images" to see what would be added
+   5. If it looks good, run option 3 to add both in parallel
+
+
+⚡ PARALLEL EXECUTION:
+
+   Option 3 in the menu runs both scripts at the same time.
+   Much faster than running them separately!
+
+
+❓ NEED HELP?
+
+   Read the full README.md in this folder for details.
+
+╚═══════════════════════════════════════════════════════════════╝
