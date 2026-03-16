@@ -14,26 +14,20 @@ SETUP:
     3. Fill in your API keys below
 """
 
-import requests
 import anthropic
 import json
+import re
 import time
 import argparse
 import os
-from pathlib import Path
 
-# ── Load .env from script directory ──────────────────────────────────────────
-_env_path = Path(__file__).parent / ".env"
-if _env_path.exists():
-    for line in _env_path.read_text().splitlines():
-        line = line.strip()
-        if line and not line.startswith("#") and "=" in line:
-            key, _, val = line.partition("=")
-            os.environ.setdefault(key.strip(), val.strip())
+from anki_common import (
+    anki_request, get_all_notes, remove_tag, add_tag, check_fully_enhanced,
+    ETYMOLOGY_MARKER, TAG_NO_ETYMOLOGY, DEFAULT_DECK,
+)
 
 # ── CONFIG ──────────────────────────────────────────────────────────────────
-DECK_NAME           = ">--Language--< -------------------------------::VHS Koreanisch"
-ANKI_CONNECT_URL    = os.environ.get("ANKI_CONNECT_URL", "http://127.0.0.1:8765")
+DECK_NAME = DEFAULT_DECK
 
 # Set to True for a dry run — Claude analyzes & prints what it would add,
 # but won't actually modify cards
@@ -47,36 +41,6 @@ claude = anthropic.Anthropic(
     api_key=os.environ.get("ANTHROPIC_API_KEY", ""),
     base_url=os.environ.get("ANTHROPIC_BASE_URL", "http://localhost:6655/anthropic/"),
 )
-
-
-def anki_request(action, **params):
-    payload = {"action": action, "version": 6, "params": params}
-    response = requests.post(ANKI_CONNECT_URL, json=payload)
-    result = response.json()
-    if result.get("error"):
-        raise Exception(f"AnkiConnect error: {result['error']}")
-    return result["result"]
-
-
-def get_all_notes(deck_name, log=print):
-    """Fetch unique notes (not cards) to avoid processing reversed duplicates."""
-    card_ids = anki_request("findCards", query=f'deck:"{deck_name}"')
-    log(f"Found {len(card_ids)} cards in deck.")
-    if not card_ids:
-        return []
-
-    cards_info = anki_request("cardsInfo", cards=card_ids)
-
-    # Deduplicate by note ID — Basic+Reversed creates 2 cards per note
-    seen_notes = {}
-    for card in cards_info:
-        note_id = card.get("note")
-        if note_id not in seen_notes:
-            seen_notes[note_id] = card
-
-    unique = list(seen_notes.values())
-    log(f"Deduplicated to {len(unique)} unique notes.\n")
-    return unique
 
 
 def get_etymology(korean_word, meaning):
@@ -179,7 +143,8 @@ def update_card_with_etymology(note_id, etymology_html, existing_extra):
     })
 
 
-def run_etymology(deck_name, dry_run=False, force_update=False, log_callback=None, stop_flag=None):
+def run_etymology(deck_name, dry_run=False, force_update=False, unenhanced_only=False,
+                  log_callback=None, stop_flag=None, progress_callback=None):
     """
     Run etymology adder on a deck. GUI-friendly entry point.
 
@@ -187,22 +152,32 @@ def run_etymology(deck_name, dry_run=False, force_update=False, log_callback=Non
         deck_name: Anki deck name to process
         dry_run: If True, preview without modifying cards
         force_update: If True, overwrite existing etymology
+        unenhanced_only: If True, only process cards missing etymology
         log_callback: callable(str) for output (defaults to print)
         stop_flag: callable() returning True to abort early
+        progress_callback: callable(current, total) for progress updates
 
     Returns:
         dict with keys: added, no_breakdown, skipped, failed
     """
     log = log_callback or print
     should_stop = stop_flag or (lambda: False)
+    progress = progress_callback or (lambda c, t: None)
 
     log("── Anki Etymology Adder ──────────────────────────")
     log(f"Deck: {deck_name}")
     log(f"Dry run: {dry_run}")
     log(f"Force update: {force_update}")
+    if unenhanced_only:
+        log(f"Filter: unenhanced only")
     log("──────────────────────────────────────────────────\n")
 
-    notes = get_all_notes(deck_name, log=log)
+    def has_etymology(extra):
+        return ETYMOLOGY_MARKER in extra
+
+    skip_tag = TAG_NO_ETYMOLOGY if unenhanced_only else None
+    notes = get_all_notes(deck_name, unenhanced_only=unenhanced_only,
+                          enhancement_check=has_etymology, skip_tag=skip_tag, log=log)
     if not notes:
         log("No notes found. Check your deck name and that Anki is open.")
         return {"added": 0, "no_breakdown": 0, "skipped": 0, "failed": 0}
@@ -217,6 +192,8 @@ def run_etymology(deck_name, dry_run=False, force_update=False, log_callback=Non
             log("\n⏹ Stopped by user.")
             break
 
+        progress(i + 1, len(notes))
+
         fields = card.get("fields", {})
         front = fields.get("Front", {}).get("value", "").strip()
         back  = fields.get("Back",  {}).get("value", "").strip()
@@ -225,7 +202,7 @@ def run_etymology(deck_name, dry_run=False, force_update=False, log_callback=Non
         extra = fields.get("Extra", {}).get("value", "")
 
         # Skip cards that already have etymology (unless force update)
-        if not force_update and '<div class="etymology"' in extra:
+        if not force_update and ETYMOLOGY_MARKER in extra:
             log(f"[{i+1}/{len(notes)}] SKIP (already has etymology): {front}")
             skipped += 1
             continue
@@ -238,6 +215,9 @@ def run_etymology(deck_name, dry_run=False, force_update=False, log_callback=Non
             if not has_breakdown or not etymology_html:
                 log(f"  ○ no breakdown needed")
                 no_breakdown += 1
+                # Tag so we don't re-evaluate next time
+                if not dry_run:
+                    add_tag(note_id, TAG_NO_ETYMOLOGY)
                 continue
 
             log(f"  ✓ etymology: {etymology_html[:60]}...")
@@ -248,15 +228,15 @@ def run_etymology(deck_name, dry_run=False, force_update=False, log_callback=Non
                 continue
 
             # Remove old etymology if force updating
-            if force_update and '<div class="etymology"' in extra:
-                # Remove old etymology section
-                parts = extra.split('</div>', 1)
-                if len(parts) > 1 and '<div class="etymology"' in parts[0]:
-                    extra = parts[1].strip()
+            if force_update and ETYMOLOGY_MARKER in extra:
+                extra = re.sub(r'<div class="etymology"[^>]*>.*?</div>\s*', '', extra, count=1, flags=re.DOTALL).strip()
 
             update_card_with_etymology(note_id, etymology_html, extra)
             log(f"  ✓ updated Extra field")
             added += 1
+
+            # Remove telegram::new tag if card is now fully enhanced
+            check_fully_enhanced(note_id, log=log)
 
             time.sleep(0.2)  # Small delay to be nice to the API
 

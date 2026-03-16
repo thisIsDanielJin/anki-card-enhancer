@@ -21,21 +21,15 @@ import json
 import time
 import argparse
 import os
-from pathlib import Path
 
-# ── Load .env from script directory ──────────────────────────────────────────
-_env_path = Path(__file__).parent / ".env"
-if _env_path.exists():
-    for line in _env_path.read_text().splitlines():
-        line = line.strip()
-        if line and not line.startswith("#") and "=" in line:
-            key, _, val = line.partition("=")
-            os.environ.setdefault(key.strip(), val.strip())
+from anki_common import (
+    anki_request, get_all_notes, get_all_decks, add_tag, check_fully_enhanced,
+    IMAGE_MARKER, TAG_NO_IMAGE, DEFAULT_DECK,
+)
 
 # ── CONFIG ──────────────────────────────────────────────────────────────────
 UNSPLASH_ACCESS_KEY = os.environ.get("UNSPLASH_ACCESS_KEY", "")
 PEXELS_API_KEY      = os.environ.get("PEXELS_API_KEY", "")
-ANKI_CONNECT_URL    = os.environ.get("ANKI_CONNECT_URL", "http://127.0.0.1:8765")
 
 # Unsplash free tier = 50 requests/hour
 # Pexels free tier = 200 requests/hour
@@ -63,22 +57,6 @@ unsplash_exhausted = False  # Track if Unsplash is out of credits
 pexels_requests_this_hour = 0
 pexels_hour_start = time.time()
 pexels_exhausted = False  # Track if Pexels is out of credits
-
-
-def anki_request(action, **params):
-    payload = {"action": action, "version": 6, "params": params}
-    response = requests.post(ANKI_CONNECT_URL, json=payload)
-    result = response.json()
-    if result.get("error"):
-        raise Exception(f"AnkiConnect error: {result['error']}")
-    return result["result"]
-
-
-def get_all_decks():
-    """Fetch all deck names from Anki."""
-    deck_names = anki_request("deckNames")
-    # Filter out default deck and any empty names
-    return [d for d in deck_names if d and d != "Default"]
 
 
 def select_deck_interactive():
@@ -117,27 +95,6 @@ def select_deck_interactive():
         except KeyboardInterrupt:
             print("\n\nCancelled.")
             return None
-
-
-def get_all_notes(deck_name, log=print):
-    """Fetch unique notes (not cards) to avoid processing reversed duplicates."""
-    card_ids = anki_request("findCards", query=f'deck:"{deck_name}"')
-    log(f"Found {len(card_ids)} cards in deck.")
-    if not card_ids:
-        return []
-
-    cards_info = anki_request("cardsInfo", cards=card_ids)
-
-    # Deduplicate by note ID — Basic+Reversed creates 2 cards per note
-    seen_notes = {}
-    for card in cards_info:
-        note_id = card.get("note")
-        if note_id not in seen_notes:
-            seen_notes[note_id] = card
-
-    unique = list(seen_notes.values())
-    log(f"Deduplicated to {len(unique)} unique notes.\n")
-    return unique
 
 
 def claude_decide(front, back, previous_failed_queries=None):
@@ -430,35 +387,50 @@ def store_image_in_anki(filename, image_bytes):
 
 
 def update_card_extra_field(note_id, filename):
-    """Update the Extra field of a note with an image tag."""
+    """Update the Extra field of a note with an image tag, preserving existing content."""
+    # Re-read current Extra to avoid clobbering other enhancers' data
+    note_info = anki_request("notesInfo", notes=[note_id])[0]
+    existing_extra = note_info["fields"]["Extra"]["value"]
+
     img_html = f'<img src="{filename}" style="max-width:250px; border-radius:8px; margin-top:12px;">'
+    if existing_extra and existing_extra.strip():
+        new_extra = existing_extra.rstrip() + "\n" + img_html
+    else:
+        new_extra = img_html
+
     anki_request("updateNoteFields", note={
         "id": note_id,
         "fields": {
-            "Extra": img_html
+            "Extra": new_extra
         }
     })
 
 
-def run_images(deck_name, dry_run=False, log_callback=None, stop_flag=None):
+def run_images(deck_name, dry_run=False, unenhanced_only=False,
+               log_callback=None, stop_flag=None, progress_callback=None):
     """
     Run image adder on a deck. GUI-friendly entry point.
 
     Args:
         deck_name: Anki deck name to process
         dry_run: If True, preview without modifying cards
+        unenhanced_only: If True, only process cards missing images
         log_callback: callable(str) for output (defaults to print)
         stop_flag: callable() returning True to abort early
+        progress_callback: callable(current, total) for progress updates
 
     Returns:
         dict with keys: added, skipped, failed
     """
     log = log_callback or print
     should_stop = stop_flag or (lambda: False)
+    progress = progress_callback or (lambda c, t: None)
 
     log("── Anki Image Adder ──────────────────────────────")
     log(f"Deck: {deck_name}")
     log(f"Dry run: {dry_run}")
+    if unenhanced_only:
+        log(f"Filter: unenhanced only")
     log(f"Unsplash limit: {UNSPLASH_HOURLY_LIMIT}/hour")
     if USE_PEXELS_FALLBACK:
         log(f"Pexels limit: {PEXELS_HOURLY_LIMIT}/hour")
@@ -466,7 +438,12 @@ def run_images(deck_name, dry_run=False, log_callback=None, stop_flag=None):
     log(f"Max search retries: 3 (with alternative queries)")
     log("──────────────────────────────────────────────────\n")
 
-    notes = get_all_notes(deck_name, log=log)
+    def has_image(extra):
+        return IMAGE_MARKER in extra
+
+    skip_tag = TAG_NO_IMAGE if unenhanced_only else None
+    notes = get_all_notes(deck_name, unenhanced_only=unenhanced_only,
+                          enhancement_check=has_image, skip_tag=skip_tag, log=log)
     if not notes:
         log("No notes found. Check your deck name and that Anki is open.")
         return {"added": 0, "skipped": 0, "failed": 0}
@@ -480,6 +457,8 @@ def run_images(deck_name, dry_run=False, log_callback=None, stop_flag=None):
             log("\n⏹ Stopped by user.")
             break
 
+        progress(i + 1, len(notes))
+
         fields = card.get("fields", {})
         front = fields.get("Front", {}).get("value", "").strip()
         back  = fields.get("Back",  {}).get("value", "").strip()
@@ -487,7 +466,7 @@ def run_images(deck_name, dry_run=False, log_callback=None, stop_flag=None):
 
         # Skip cards that already have an image in Extra
         extra = fields.get("Extra", {}).get("value", "")
-        if "<img" in extra:
+        if IMAGE_MARKER in extra:
             log(f"[{i+1}/{len(notes)}] SKIP (already has image): {front}")
             skipped += 1
             continue
@@ -501,6 +480,9 @@ def run_images(deck_name, dry_run=False, log_callback=None, stop_flag=None):
             if not should_add:
                 log(f"  ✗ not visual, skipping")
                 skipped += 1
+                # Tag so we don't re-evaluate next time
+                if not dry_run:
+                    add_tag(note_id, TAG_NO_IMAGE)
                 continue
 
             if dry_run:
@@ -576,6 +558,10 @@ def run_images(deck_name, dry_run=False, log_callback=None, stop_flag=None):
                 update_card_extra_field(note_id, filename)
                 log(f"  ✓ added: {filename}")
                 added += 1
+
+                # Remove telegram::new tag if card is now fully enhanced
+                check_fully_enhanced(note_id, log=log)
+
                 success = True
                 break  # Exit retry loop
 

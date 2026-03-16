@@ -19,23 +19,15 @@ import re
 import tempfile
 import time
 import argparse
-from pathlib import Path
 
 import edge_tts
-import requests
 
-# ── Load .env from script directory ──────────────────────────────────────────
-_env_path = Path(__file__).parent / ".env"
-if _env_path.exists():
-    for line in _env_path.read_text().splitlines():
-        line = line.strip()
-        if line and not line.startswith("#") and "=" in line:
-            key, _, val = line.partition("=")
-            os.environ.setdefault(key.strip(), val.strip())
+from anki_common import (
+    anki_request, get_all_notes, check_fully_enhanced,
+    VOICE_MARKER,
+)
 
 # ── CONFIG ──────────────────────────────────────────────────────────────────
-ANKI_CONNECT_URL = os.environ.get("ANKI_CONNECT_URL", "http://127.0.0.1:8765")
-
 # Available Korean voices
 KOREAN_VOICES = {
     "SunHi":  "ko-KR-SunHiNeural",
@@ -44,41 +36,6 @@ KOREAN_VOICES = {
 }
 DEFAULT_VOICE = "SunHi"
 # ────────────────────────────────────────────────────────────────────────────
-
-
-def anki_request(action, **params):
-    payload = {"action": action, "version": 6, "params": params}
-    response = requests.post(ANKI_CONNECT_URL, json=payload)
-    result = response.json()
-    if result.get("error"):
-        raise Exception(f"AnkiConnect error: {result['error']}")
-    return result["result"]
-
-
-def get_all_decks():
-    """Fetch all deck names from Anki."""
-    deck_names = anki_request("deckNames")
-    return [d for d in deck_names if d and d != "Default"]
-
-
-def get_all_notes(deck_name, log=print):
-    """Fetch unique notes (not cards) to avoid processing reversed duplicates."""
-    card_ids = anki_request("findCards", query=f'deck:"{deck_name}"')
-    log(f"Found {len(card_ids)} cards in deck.")
-    if not card_ids:
-        return []
-
-    cards_info = anki_request("cardsInfo", cards=card_ids)
-
-    seen_notes = {}
-    for card in cards_info:
-        note_id = card.get("note")
-        if note_id not in seen_notes:
-            seen_notes[note_id] = card
-
-    unique = list(seen_notes.values())
-    log(f"Deduplicated to {len(unique)} unique notes.\n")
-    return unique
 
 
 def strip_html(text):
@@ -143,7 +100,8 @@ def update_card_extra_with_audio(note_id, filename, existing_extra):
     })
 
 
-def run_voice(deck_name, dry_run=False, voice="SunHi", log_callback=None, stop_flag=None):
+def run_voice(deck_name, dry_run=False, voice="SunHi", unenhanced_only=False,
+              log_callback=None, stop_flag=None, progress_callback=None):
     """
     Run voice adder on a deck. GUI-friendly entry point.
 
@@ -151,14 +109,17 @@ def run_voice(deck_name, dry_run=False, voice="SunHi", log_callback=None, stop_f
         deck_name: Anki deck name to process
         dry_run: If True, preview without modifying cards
         voice: Korean voice name (SunHi, InJoon, Hyunsu)
+        unenhanced_only: If True, only process cards missing voice
         log_callback: callable(str) for output (defaults to print)
         stop_flag: callable() returning True to abort early
+        progress_callback: callable(current, total) for progress updates
 
     Returns:
         dict with keys: added, skipped, failed
     """
     log = log_callback or print
     should_stop = stop_flag or (lambda: False)
+    progress = progress_callback or (lambda c, t: None)
 
     voice_id = KOREAN_VOICES.get(voice, KOREAN_VOICES[DEFAULT_VOICE])
 
@@ -166,9 +127,15 @@ def run_voice(deck_name, dry_run=False, voice="SunHi", log_callback=None, stop_f
     log(f"Deck: {deck_name}")
     log(f"Dry run: {dry_run}")
     log(f"Voice: {voice} ({voice_id})")
+    if unenhanced_only:
+        log(f"Filter: unenhanced only")
     log("──────────────────────────────────────────────────\n")
 
-    notes = get_all_notes(deck_name, log=log)
+    def has_voice(extra):
+        return VOICE_MARKER in extra
+
+    notes = get_all_notes(deck_name, unenhanced_only=unenhanced_only,
+                          enhancement_check=has_voice, log=log)
     if not notes:
         log("No notes found. Check your deck name and that Anki is open.")
         return {"added": 0, "skipped": 0, "failed": 0}
@@ -181,6 +148,8 @@ def run_voice(deck_name, dry_run=False, voice="SunHi", log_callback=None, stop_f
         if should_stop():
             log("\n⏹ Stopped by user.")
             break
+
+        progress(i + 1, len(notes))
 
         fields = card.get("fields", {})
         front = fields.get("Front", {}).get("value", "").strip()
@@ -195,7 +164,7 @@ def run_voice(deck_name, dry_run=False, voice="SunHi", log_callback=None, stop_f
 
         # Skip cards that already have audio in Extra
         extra = fields.get("Extra", {}).get("value", "")
-        if "[sound:" in extra:
+        if VOICE_MARKER in extra:
             log(f"[{i+1}/{len(notes)}] SKIP (already has audio): {korean_word}")
             skipped += 1
             continue
@@ -216,6 +185,9 @@ def run_voice(deck_name, dry_run=False, voice="SunHi", log_callback=None, stop_f
             update_card_extra_with_audio(note_id, filename, extra)
             log(f"  ✓ added to card")
             added += 1
+
+            # Remove telegram::new tag if card is now fully enhanced
+            check_fully_enhanced(note_id, log=log)
 
             time.sleep(0.1)  # Small delay between TTS requests
 

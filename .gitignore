@@ -17,3 +17,8 @@ build/
 .vscode/
 *.swp
 *.swo
+
+# Telegram bot
+pending_cards.json
+bot.log
+bot.err.log
